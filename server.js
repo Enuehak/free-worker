@@ -136,6 +136,7 @@ async function handleRun(req, res) {
 const server = http.createServer(async (req, res) => {
   served++;
   const url = new URL(req.url, 'http://localhost');
+  if (served <= 40) console.log(`[${NODE_ID}] ${req.method} ${url.pathname} from ${req.socket.remoteAddress}`);
   if (req.method === 'OPTIONS') return send(res, 204, {});
   if (url.pathname === '/health' || url.pathname === '/healthz') {
     return send(res, 200, {
@@ -159,7 +160,7 @@ const server = http.createServer(async (req, res) => {
 // reverse). Listen on both so either probe finds us.
 const PORTS = new Set([Number(process.env.PORT) || 8080, 8080]);
 for (const p of PORTS) {
-  server.listen(p, '0.0.0.0', () => {
+  server.listen(p, () => {
     console.log(`[${NODE_ID}] listening on ${p} (auth ${TOKEN || TOKEN_SHA256 ? 'on' : 'off — set WORKER_TOKEN or TOKEN_SHA256'})`);
   });
 }
