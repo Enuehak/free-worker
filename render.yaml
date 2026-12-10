@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: free-worker
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ID
+        value: render-worker-1
+      - key: WORKER_TOKEN
+        sync: false
