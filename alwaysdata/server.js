@@ -109,7 +109,13 @@ async function handler(req, res) {
 
   if (req.method === 'OPTIONS') {
     served++;
-    return send(res, 204, { ok: true });
+    res.writeHead(204, {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'authorization,content-type',
+      'access-control-allow-methods': 'GET,POST,OPTIONS',
+      'access-control-max-age': '86400',
+    });
+    return res.end();
   }
 
   if (req.method === 'GET' && (path === '/health' || path === '/healthz')) {
