@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>free-worker</title>
+<style>body{font:15px/1.6 system-ui,sans-serif;margin:40px;max-width:640px}code{background:#f4f4f5;padding:2px 5px;border-radius:4px}</style>
+<h1>free-worker</h1>
+<p>Tiny Bearer-auth compute worker running on Netlify Functions.</p>
+<ul>
+  <li><code>GET /health</code> — liveness, no auth</li>
+  <li><code>POST /run</code> — <code>Authorization: Bearer &lt;token&gt;</code>, ops: <code>echo</code>, <code>time</code>, <code>sysinfo</code>, <code>fetch</code></li>
+</ul>

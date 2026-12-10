@@ -1,0 +1,18 @@
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+
+[[redirects]]
+  from = "/health"
+  to = "/.netlify/functions/worker"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/run"
+  to = "/.netlify/functions/worker"
+  status = 200
+  force = true
