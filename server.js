@@ -11,6 +11,7 @@ const http = require('http');
 const os = require('os');
 
 const TOKEN = process.env.WORKER_TOKEN || '';
+const TOKEN_SHA256 = (process.env.TOKEN_SHA256 || '').toLowerCase().trim();
 const NODE_ID = process.env.NODE_ID || 'free-worker-1';
 const PORT = process.env.PORT || 8080;
 const START = Date.now();
@@ -93,9 +94,20 @@ function readJson(req) {
   });
 }
 
-async function handleRun(req, res) {
+function authOk(req) {
   const auth = String(req.headers.authorization || '');
-  if (!TOKEN || auth !== 'Bearer ' + TOKEN) return unauthorized(res);
+  if (!auth.startsWith('Bearer ')) return false;
+  const given = auth.slice(7);
+  if (TOKEN && given === TOKEN) return true;
+  if (TOKEN_SHA256) {
+    const h = require('crypto').createHash('sha256').update(given).digest('hex');
+    return h === TOKEN_SHA256;
+  }
+  return false;
+}
+
+async function handleRun(req, res) {
+  if (!authOk(req)) return unauthorized(res);
   let body;
   try { body = await readJson(req); } catch (e) { return send(res, 400, { ok: false, error: String(e.message) }); }
   const op = body.op || 'echo';
@@ -144,5 +156,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[${NODE_ID}] listening on ${PORT} (auth ${TOKEN ? 'on' : 'off — set WORKER_TOKEN'})`);
+  console.log(`[${NODE_ID}] listening on ${PORT} (auth ${TOKEN || TOKEN_SHA256 ? 'on' : 'off — set WORKER_TOKEN or TOKEN_SHA256'})`);
 });
