@@ -155,6 +155,11 @@ const server = http.createServer(async (req, res) => {
   return send(res, 404, { ok: false, error: 'not_found' });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[${NODE_ID}] listening on ${PORT} (auth ${TOKEN || TOKEN_SHA256 ? 'on' : 'off — set WORKER_TOKEN or TOKEN_SHA256'})`);
-});
+// Some hosts inject their own PORT while their health check probes 8080 (or the
+// reverse). Listen on both so either probe finds us.
+const PORTS = new Set([Number(process.env.PORT) || 8080, 8080]);
+for (const p of PORTS) {
+  server.listen(p, '0.0.0.0', () => {
+    console.log(`[${NODE_ID}] listening on ${p} (auth ${TOKEN || TOKEN_SHA256 ? 'on' : 'off — set WORKER_TOKEN or TOKEN_SHA256'})`);
+  });
+}
