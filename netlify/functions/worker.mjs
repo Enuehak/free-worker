@@ -58,7 +58,7 @@ async function opFetch(args) {
       headers: args.headers || {},
       body: args.body == null ? undefined : (typeof args.body === 'string' ? args.body : JSON.stringify(args.body)),
       signal: ac.signal,
-      redirect: 'follow',
+      redirect: 'manual',
     });
     const text = await r.text();
     return {
