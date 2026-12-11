@@ -70,7 +70,7 @@ async function opFetch(args) {
       headers: args.headers && typeof args.headers === 'object' ? args.headers : {},
       body: args.body == null ? undefined : (typeof args.body === 'string' ? args.body : JSON.stringify(args.body)),
       signal: ac.signal,
-      redirect: 'follow',
+      redirect: 'manual', // SSRF: report the 3xx, never follow it (same rule as server.js)
     });
     const text = await r.text();
     return {
