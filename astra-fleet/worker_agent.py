@@ -27,6 +27,16 @@
   `links`, `text_preview`). payload: `{url, max_links?, max_bytes?, timeout_s?, delay_s?}`
 - `delay_s`(0~60초): smoke/cancel 테스트용 지연. 취소 통지·종료 신호에 즉시 반응한다.
 
+- `extract` / `html_extract`: HTML·XML·JSON·텍스트 구조화 추출(제목·헤딩·meta·링크·
+  선택자·regex·JSON 경로·정제 텍스트). URL 은 SSRF 검사 후 fetch.
+- `transform` / `batch_compute`: 선언적 JSON/CSV/텍스트 파이프라인(filter/map/sort/group/
+  aggregate/dedup/normalize/regex_extract/word_count/hash/url_normalize/score/cast/template/limit).
+- `verify` / `multi_probe`: 배치 HTTP 상태·헤더·지연·TLS 만료·리다이렉트·내용 검증(SSRF).
+- `rss_sitemap`: RSS/Atom/sitemap.xml 파싱·정규화. `safe_eval_expr`: 허용목록 AST 만
+  평가하는 안전 표현식(import·exec·getattr·dunder 금지). `sysinfo`: 노드 리소스 감사.
+- 새 kind 는 caps 에 `extract,transform,verify,rss_sitemap,safe_eval_expr,sysinfo` 토큰을
+  광고한 워커만 `needs=` 게이트로 받는다(구 워커와 100% 호환).
+
 안전 제한(SSRF 방어)
 - `crawl`/`light` 가 요청하는 외부 URL 은 http/https 만 허용하고, 호스트를 실제로
   해석(resolve)한 뒤 사설/루프백/링크로컬/멀티캐스트/미지정 IP
@@ -36,7 +46,18 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import csv
+import datetime
+import email.utils as email_utils
+import hashlib
+import io
 import ipaddress
+import math
+import platform
+import shutil
+import unicodedata
+import xml.etree.ElementTree as ET
 import json
 import logging
 import os
@@ -59,7 +80,7 @@ try:  # Python 3.12 http.client
 except ImportError:  # pragma: no cover
     import http.client as http_client  # type: ignore
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 DEFAULT_FLEET_URL = "https://jakebot.v6.army"
 DEFAULT_TOKEN_FILE = os.path.join("~", ".astra-fleet", "worker.token")
@@ -299,7 +320,8 @@ def _decode_body(body: bytes, content_type: str = "") -> tuple[str, Optional[str
 def fetch_url(url: str, *, method: str = "GET", timeout: float = DEFAULT_HTTP_TIMEOUT,
               max_bytes: int = 1024 * 1024, max_redirects: int = MAX_REDIRECTS,
               cancel_event: Optional[threading.Event] = None,
-              resolver: Optional[Callable[..., list]] = None) -> dict:
+              resolver: Optional[Callable[..., list]] = None,
+              capture_tls: bool = False) -> dict:
     """공개 URL 을 SSRF 검사를 거쳐 GET 한다. 리다이렉트도 매 홉 검사.
 
     반환: {url, final_url, status, headers(dict lower), content_type, body(bytes),
@@ -324,11 +346,28 @@ def fetch_url(url: str, *, method: str = "GET", timeout: float = DEFAULT_HTTP_TI
 
         sock = _connect_public(host, port, timeout, resolver=resolver)
         conn = None
+        tls_info = None
         try:
             if scheme == "https":
                 ctx = ssl.create_default_context()
                 sock = ctx.wrap_socket(sock, server_hostname=host)
                 sock.settimeout(timeout)
+                if capture_tls:
+                    try:
+                        cert = sock.getpeercert() or {}
+                        na = cert.get("notAfter")
+                        if na:
+                            exp = ssl.cert_time_to_seconds(na)
+                            subj = dict(x[0] for x in cert.get("subject", ()) if x)
+                            iss = dict(x[0] for x in cert.get("issuer", ()) if x)
+                            tls_info = {
+                                "not_after": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exp)),
+                                "days_left": int((exp - time.time()) // 86400),
+                                "subject": str(subj.get("commonName") or "")[:200],
+                                "issuer": str(iss.get("organizationName") or "")[:200],
+                            }
+                    except Exception:  # noqa: BLE001
+                        tls_info = None
                 conn = http_client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
             else:
                 conn = http_client.HTTPConnection(host, port, timeout=timeout)
@@ -385,6 +424,7 @@ def fetch_url(url: str, *, method: str = "GET", timeout: float = DEFAULT_HTTP_TI
                 "charset": None,
                 "truncated": truncated,
                 "redirects": redirects,
+                "tls": tls_info,
             }
         finally:
             if conn is not None:
@@ -826,6 +866,8 @@ class JobContext:
     llm_call: Callable[[dict], dict]
     http_timeout: float = DEFAULT_HTTP_TIMEOUT
     llm_timeout: float = DEFAULT_LLM_TIMEOUT
+    #: 엣지 브리지 등에서 주입하는 SSRF-guarded fetch 대체(없으면 fetch_url 사용)
+    fetch: Optional[Callable[..., dict]] = None
 
 
 def _sleep_cancellable(seconds: float, cancel_event: threading.Event) -> None:
@@ -1049,6 +1091,2081 @@ def _handle_crawl(payload: dict, ctx: JobContext) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# 범용 작업 kind (2026-12-23) — extract / transform / verify / rss_sitemap /
+# safe_eval_expr / sysinfo.
+#
+# 원칙
+# - 전부 선언적(payload)으로만 동작한다. 임의 셸 실행·eval/exec·compile·import·
+#   getattr·dunder 접근은 없다. 표현식은 AST 허용목록(산술/비교/불리언/첨자/리터럴/
+#   소수 허용 함수·허용 문자열·리스트·딕셔너리 메서드)만 평가한다.
+# - URL 요청은 모두 validate_public_url + resolve_public_targets(SSRF 검사)를
+#   거친 fetch_url(또는 ctx.fetch)로만 나간다. 사설/루프백/링크로컬/CGNAT/메타데이터
+#   IP·file:// 등은 SSRFBlocked 로 거부된다.
+# - 입력 크기·노드 수·연산 수·결과 크기에 상한을 둔다(2MB 결과 캡과 별개로 입출력
+#   상한을 명시해 한 잡이 워커 자원을 고갈시키지 않게 한다).
+# ---------------------------------------------------------------------------
+GENERAL_KINDS = ("extract", "html_extract", "transform", "batch_compute",
+                 "verify", "multi_probe", "rss_sitemap", "safe_eval_expr", "sysinfo")
+#: 새 kind 를 실행할 수 있는 워커가 추가로 광고하는 caps 토큰(needs 게이트용).
+GENERAL_CAPS = ("extract", "transform", "verify", "rss_sitemap", "safe_eval_expr", "sysinfo")
+SUPPORTED_KINDS = ("noop", "echo", "light", "crawl") + GENERAL_KINDS
+
+_MAX_INPUT_CHARS = 2 * 1024 * 1024
+_MAX_ROWS = 50000
+_MAX_TEXT_FIELD = 500000
+
+
+def _payload_text(payload: dict, *keys: str, max_chars: int = _MAX_INPUT_CHARS) -> Optional[str]:
+    for k in keys:
+        v = payload.get(k)
+        if isinstance(v, str) and v:
+            if len(v) > max_chars:
+                raise NonRetryableError("payload_too_large:%s:%d>%d" % (k, len(v), max_chars))
+            return v
+    return None
+
+
+def _ctx_fetch(ctx: JobContext, url: str, *, timeout: float = DEFAULT_HTTP_TIMEOUT,
+               max_bytes: int = 65536, method: str = "GET", capture_tls: bool = False) -> dict:
+    """ctx.fetch(엣지 브리지) 가 있으면 그걸, 없으면 SSRF-guarded fetch_url 을 쓴다."""
+    fetch = getattr(ctx, "fetch", None)
+    if fetch is not None:
+        return fetch(url, timeout=timeout, max_bytes=max_bytes, method=method,
+                     cancel_event=ctx.cancel_event, capture_tls=capture_tls)
+    return fetch_url(url, method=method, timeout=timeout, max_bytes=max_bytes,
+                     cancel_event=ctx.cancel_event, capture_tls=capture_tls)
+
+
+# ---------------------------------------------------------------------------
+# sysinfo — 노드 리소스·버전 감사(읽기 전용)
+# ---------------------------------------------------------------------------
+def _handle_sysinfo(payload: dict, ctx: JobContext) -> dict:
+    _maybe_delay(payload, ctx)
+    info: dict[str, Any] = {
+        "ok": True, "kind": "sysinfo", "worker_id": ctx.worker_id, "node": ctx.node,
+        "worker_version": VERSION, "supported_kinds": list(SUPPORTED_KINDS),
+    }
+    try:
+        info["python"] = sys.version.split()[0]
+        info["platform"] = "%s %s" % (platform.system(), platform.machine())
+        info["cpu_count"] = os.cpu_count()
+        try:
+            mem: dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    parts = v.strip().split()
+                    if parts and parts[0].isdigit():
+                        mem[k.strip()] = int(parts[0])
+            info["mem_total_mb"] = mem.get("MemTotal", 0) // 1024
+            info["mem_available_mb"] = (mem.get("MemAvailable", mem.get("MemFree", 0))) // 1024
+            info["swap_total_mb"] = mem.get("SwapTotal", 0) // 1024
+            info["swap_free_mb"] = mem.get("SwapFree", 0) // 1024
+        except OSError:
+            pass
+        try:
+            du = shutil.disk_usage("/")
+            info["disk_total_mb"] = int(du.total // (1024 * 1024))
+            info["disk_free_mb"] = int(du.free // (1024 * 1024))
+            info["disk_used_pct"] = round(100.0 * du.used / du.total, 1) if du.total else None
+        except OSError:
+            pass
+    except Exception as e:  # noqa: BLE001 — 감사 실패가 잡 실패는 아니다
+        info["probe_error"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+    info["ts"] = time.time()
+    return info
+
+
+# ---------------------------------------------------------------------------
+# 안전 표현식 평가기 (AST 허용목록) — safe_eval_expr / transform expr 공용
+# ---------------------------------------------------------------------------
+_EXPR_MAX_LEN = 1000
+_EXPR_MAX_AST_NODES = 250
+_EXPR_MAX_DEPTH = 24
+_EXPR_MAX_STR = 20000
+_EXPR_MAX_INT = 10 ** 15
+_EXPR_MAX_SEQ = 5000
+
+
+def _expr_num(x: Any) -> Optional[float]:
+    """CSV 문자열 등 숫자 변환 — 실패하면 None."""
+    if isinstance(x, bool):
+        return int(x)
+    if isinstance(x, (int, float)):
+        return x
+    if isinstance(x, str):
+        s = x.strip().replace(",", "")
+        if not s:
+            return None
+        try:
+            if re.fullmatch(r"[+-]?\d+", s):
+                return int(s)
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _expr_clamp(x: Any, lo: Any, hi: Any) -> Any:
+    return max(lo, min(hi, x))
+
+
+#: 허용 함수(순수 계산·문자열/시퀀스 조회만). getattr/eval/exec/open/__import__ 없음.
+_EXPR_ALLOWED_CALLS: dict[str, Any] = {
+    "len": len, "abs": abs, "min": min, "max": max, "sum": sum, "round": round,
+    "int": int, "float": float, "str": str, "bool": bool, "sorted": sorted,
+    "any": any, "all": all, "clamp": _expr_clamp, "num": _expr_num,
+}
+#: 허용 메서드(str/list/dict 전용, 이름은 밑줄로 시작하지 않는다).
+_EXPR_ALLOWED_METHODS = frozenset({
+    "lower", "upper", "strip", "lstrip", "rstrip", "title", "capitalize",
+    "startswith", "endswith", "replace", "split", "join", "get", "keys",
+    "values", "items", "count", "index", "find",
+})
+_EXPR_NODE_TYPES = (
+    ast.Expression, ast.Constant, ast.Name, ast.Load, ast.BinOp, ast.UnaryOp,
+    ast.BoolOp, ast.Compare, ast.IfExp, ast.Subscript, ast.Slice, ast.List,
+    ast.Tuple, ast.Dict, ast.Set, ast.Call, ast.keyword, ast.Attribute,
+    ast.And, ast.Or, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod,
+    ast.Pow, ast.UAdd, ast.USub, ast.Not, ast.Eq, ast.NotEq, ast.Lt, ast.LtE,
+    ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot,
+)
+
+
+class _ExprError(Exception):
+    pass
+
+
+def _expr_guard_value(v: Any) -> Any:
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+            raise _ExprError("non_finite_number")
+        if abs(v) > _EXPR_MAX_INT:
+            raise _ExprError("number_too_large")
+        return v
+    if isinstance(v, str):
+        if len(v) > _EXPR_MAX_STR:
+            raise _ExprError("string_too_large")
+        return v
+    if isinstance(v, (list, tuple)):
+        if len(v) > _EXPR_MAX_SEQ:
+            raise _ExprError("sequence_too_large")
+        return [_expr_guard_value(x) for x in v]
+    if isinstance(v, (set, frozenset)):
+        if len(v) > _EXPR_MAX_SEQ:
+            raise _ExprError("sequence_too_large")
+        return [_expr_guard_value(x) for x in v]
+    if isinstance(v, dict):
+        if len(v) > _EXPR_MAX_SEQ:
+            raise _ExprError("mapping_too_large")
+        out = {}
+        for k, x in v.items():
+            if not isinstance(k, (str, int, float, bool)) and k is not None:
+                raise _ExprError("mapping_key_forbidden")
+            out[str(k)] = _expr_guard_value(x)
+        return out
+    raise _ExprError("unsupported_type:%s" % type(v).__name__)
+
+
+def _expr_validate(tree: ast.AST, env: dict) -> None:
+    count = 0
+    for n in ast.walk(tree):
+        count += 1
+        if count > _EXPR_MAX_AST_NODES:
+            raise _ExprError("too_many_nodes")
+        if not isinstance(n, _EXPR_NODE_TYPES):
+            raise _ExprError("ast_forbidden:%s" % type(n).__name__)
+        if isinstance(n, ast.Name):
+            i = n.id
+            if i.startswith("_"):
+                raise _ExprError("forbidden_name:%s" % i)
+            if i not in env and i not in ("True", "False", "None") and i not in _EXPR_ALLOWED_CALLS:
+                raise _ExprError("name_not_allowed:%s" % i)
+        elif isinstance(n, ast.Attribute):
+            if n.attr.startswith("_"):
+                raise _ExprError("forbidden_attr:%s" % n.attr)
+            # 메서드 호출은 _EXPR_ALLOWED_METHODS 로 런타임 검사(밑줄만 아니면 속성 구문 자체는
+            # 허용해 dict 필드 접근 user.name 을 지원한다 — 런타임엔 dict 키 조회만 허용).
+        elif isinstance(n, ast.Constant):
+            v = n.value
+            if not (v is None or isinstance(v, (bool, int, float, str))):
+                raise _ExprError("constant_forbidden:%s" % type(v).__name__)
+            if isinstance(v, str) and len(v) > _EXPR_MAX_STR:
+                raise _ExprError("constant_too_large")
+        elif isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Name):
+                if n.func.id.startswith("_"):
+                    raise _ExprError("forbidden_name:%s" % n.func.id)
+                if n.func.id not in _EXPR_ALLOWED_CALLS:
+                    raise _ExprError("call_not_allowed:%s" % n.func.id)
+            elif isinstance(n.func, ast.Attribute):
+                if n.func.attr.startswith("_") or n.func.attr not in _EXPR_ALLOWED_METHODS:
+                    raise _ExprError("method_not_allowed:%s" % n.func.attr)
+            else:
+                raise _ExprError("call_not_allowed")
+            for a in n.args:
+                if isinstance(a, ast.Starred):
+                    raise _ExprError("starred_not_allowed")
+            for kw in n.keywords:
+                if kw.arg is None or kw.arg.startswith("_"):
+                    raise _ExprError("keyword_not_allowed")
+
+
+def _expr_eval(node: ast.AST, env: dict, depth: int = 0) -> Any:
+    if depth > _EXPR_MAX_DEPTH:
+        raise _ExprError("too_deep")
+    if isinstance(node, ast.Expression):
+        return _expr_eval(node.body, env, depth + 1)
+    if isinstance(node, ast.Constant):
+        v = node.value
+        if isinstance(v, bool) or v is None or isinstance(v, str):
+            return v
+        if isinstance(v, (int, float)):
+            return _expr_guard_value(v)
+        raise _ExprError("constant_forbidden:%s" % type(v).__name__)
+    if isinstance(node, ast.Name):
+        i = node.id
+        if i.startswith("_"):
+            raise _ExprError("forbidden_name:%s" % i)
+        if i in env:
+            return _expr_guard_value(env[i])
+        if i == "True":
+            return True
+        if i == "False":
+            return False
+        if i == "None":
+            return None
+        raise _ExprError("name_not_allowed:%s" % i)
+    if isinstance(node, ast.Attribute):
+        # 허용: dict 필드 접근만 (user.name). 그 외 임의 객체 속성은 금지(dict 키만 조회).
+        if node.attr.startswith("_"):
+            raise _ExprError("forbidden_attr:%s" % node.attr)
+        base = _expr_eval(node.value, env, depth + 1)
+        if isinstance(base, dict) and node.attr in base:
+            return _expr_guard_value(base[node.attr])
+        raise _ExprError("attribute_not_allowed:%s" % node.attr)
+    if isinstance(node, ast.BinOp):
+        a = _expr_eval(node.left, env, depth + 1)
+        b = _expr_eval(node.right, env, depth + 1)
+        op = node.op
+        try:
+            if isinstance(op, ast.Add):
+                r = a + b
+            elif isinstance(op, ast.Sub):
+                r = a - b
+            elif isinstance(op, ast.Mult):
+                if isinstance(a, str) and isinstance(b, int) and abs(b) > _EXPR_MAX_STR:
+                    raise _ExprError("string_too_large")
+                if isinstance(b, str) and isinstance(a, int) and abs(a) > _EXPR_MAX_STR:
+                    raise _ExprError("string_too_large")
+                r = a * b
+            elif isinstance(op, ast.Div):
+                r = a / b
+            elif isinstance(op, ast.FloorDiv):
+                r = a // b
+            elif isinstance(op, ast.Mod):
+                r = a % b
+            elif isinstance(op, ast.Pow):
+                if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+                    raise _ExprError("pow_type_forbidden")
+                if isinstance(b, bool) or isinstance(a, bool):
+                    raise _ExprError("pow_type_forbidden")
+                if abs(b) > 24 or abs(a) > 10 ** 9:
+                    raise _ExprError("pow_too_large")
+                r = a ** b
+            else:
+                raise _ExprError("operator_not_allowed:%s" % type(op).__name__)
+        except _ExprError:
+            raise
+        except ZeroDivisionError as e:
+            raise _ExprError("division_by_zero") from e
+        except (TypeError, OverflowError, ValueError) as e:
+            raise _ExprError("eval_error:%s" % type(e).__name__) from e
+        if isinstance(r, complex):
+            raise _ExprError("complex_result")
+        return _expr_guard_value(r)
+    if isinstance(node, ast.UnaryOp):
+        v = _expr_eval(node.operand, env, depth + 1)
+        if isinstance(node.op, ast.UAdd):
+            return _expr_guard_value(+v)
+        if isinstance(node.op, ast.USub):
+            return _expr_guard_value(-v)
+        if isinstance(node.op, ast.Not):
+            return not v
+        raise _ExprError("operator_not_allowed:%s" % type(node.op).__name__)
+    if isinstance(node, ast.BoolOp):
+        is_and = isinstance(node.op, ast.And)
+        if not is_and and not isinstance(node.op, ast.Or):
+            raise _ExprError("operator_not_allowed:%s" % type(node.op).__name__)
+        last: Any = None
+        for sub in node.values:
+            last = _expr_eval(sub, env, depth + 1)
+            if is_and and not last:
+                return last
+            if (not is_and) and last:
+                return last
+        return last
+    if isinstance(node, ast.Compare):
+        left = _expr_eval(node.left, env, depth + 1)
+        for op, comp in zip(node.ops, node.comparators):
+            right = _expr_eval(comp, env, depth + 1)
+            if isinstance(op, ast.Eq):
+                ok = left == right
+            elif isinstance(op, ast.NotEq):
+                ok = left != right
+            elif isinstance(op, ast.Lt):
+                ok = left < right
+            elif isinstance(op, ast.LtE):
+                ok = left <= right
+            elif isinstance(op, ast.Gt):
+                ok = left > right
+            elif isinstance(op, ast.GtE):
+                ok = left >= right
+            elif isinstance(op, ast.In):
+                if isinstance(right, str) and len(str(left)) > 10000:
+                    raise _ExprError("in_operand_too_large")
+                ok = left in right
+            elif isinstance(op, ast.NotIn):
+                ok = left not in right
+            elif isinstance(op, ast.Is):
+                ok = left is right
+            elif isinstance(op, ast.IsNot):
+                ok = left is not right
+            else:
+                raise _ExprError("operator_not_allowed:%s" % type(op).__name__)
+            if not ok:
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.IfExp):
+        test = _expr_eval(node.test, env, depth + 1)
+        return _expr_eval(node.body if test else node.orelse, env, depth + 1)
+    if isinstance(node, ast.Subscript):
+        cont = _expr_eval(node.value, env, depth + 1)
+        idx = _expr_eval(node.slice, env, depth + 1)
+        if not isinstance(cont, (list, tuple, str, dict)):
+            raise _ExprError("subscript_not_allowed")
+        if isinstance(cont, dict):
+            if idx is None or isinstance(idx, (str, int, float, bool)):
+                try:
+                    return _expr_guard_value(cont[idx])
+                except KeyError as e:
+                    raise _ExprError("key_not_found") from e
+            raise _ExprError("bad_index")
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            if abs(idx) > 100000:
+                raise _ExprError("index_too_large")
+        elif not isinstance(idx, slice):
+            raise _ExprError("bad_index")
+        try:
+            return _expr_guard_value(cont[idx])
+        except (IndexError, TypeError) as e:
+            raise _ExprError("index_error") from e
+    if isinstance(node, ast.Slice):
+        return slice(_expr_eval(node.lower, env, depth + 1) if node.lower is not None else None,
+                     _expr_eval(node.upper, env, depth + 1) if node.upper is not None else None,
+                     _expr_eval(node.step, env, depth + 1) if node.step is not None else None)
+    if isinstance(node, ast.List):
+        return [_expr_eval(x, env, depth + 1) for x in node.elts][:_EXPR_MAX_SEQ]
+    if isinstance(node, ast.Tuple):
+        return tuple(_expr_eval(x, env, depth + 1) for x in node.elts)[:_EXPR_MAX_SEQ]
+    if isinstance(node, ast.Set):
+        vals = [_expr_eval(x, env, depth + 1) for x in node.elts][:_EXPR_MAX_SEQ]
+        try:
+            return list({_expr_guard_value(x) if not isinstance(x, (list, dict)) else compact_json(x) for x in vals})
+        except TypeError as e:
+            raise _ExprError("unhashable_set_item") from e
+    if isinstance(node, ast.Dict):
+        out_dict: dict[str, Any] = {}
+        for k, v in zip(node.keys, node.values):
+            if k is None:
+                raise _ExprError("dict_unpack_forbidden")
+            kv = _expr_eval(k, env, depth + 1)
+            if not isinstance(kv, (str, int, float, bool)) and kv is not None:
+                raise _ExprError("dict_key_forbidden")
+            out_dict[str(kv)] = _expr_eval(v, env, depth + 1)
+        if len(out_dict) > _EXPR_MAX_SEQ:
+            raise _ExprError("mapping_too_large")
+        return out_dict
+    if isinstance(node, ast.Call):
+        args = []
+        for a in node.args:
+            if isinstance(a, ast.Starred):
+                raise _ExprError("starred_not_allowed")
+            args.append(_expr_eval(a, env, depth + 1))
+        kwargs: dict[str, Any] = {}
+        for kw in node.keywords:
+            if kw.arg is None or kw.arg.startswith("_"):
+                raise _ExprError("keyword_not_allowed")
+            kwargs[kw.arg] = _expr_eval(kw.value, env, depth + 1)
+        fn = node.func
+        try:
+            if isinstance(fn, ast.Name):
+                name = fn.id
+                if name.startswith("_"):
+                    raise _ExprError("forbidden_name:%s" % name)
+                func = _EXPR_ALLOWED_CALLS.get(name)
+                if func is None:
+                    raise _ExprError("call_not_allowed:%s" % name)
+                r = func(*args, **kwargs)
+                return _expr_guard_value(r)
+            if isinstance(fn, ast.Attribute):
+                attr = fn.attr
+                if attr.startswith("_"):
+                    raise _ExprError("forbidden_attr:%s" % attr)
+                if attr not in _EXPR_ALLOWED_METHODS:
+                    raise _ExprError("method_not_allowed:%s" % attr)
+                base = _expr_eval(fn.value, env, depth + 1)
+                if not isinstance(base, (str, list, tuple, dict)):
+                    raise _ExprError("method_not_allowed:%s" % attr)
+                method = getattr(base, attr, None)
+                if method is None or not callable(method):
+                    raise _ExprError("method_missing:%s" % attr)
+                r = method(*args, **kwargs)
+                return _expr_guard_value(r)
+            raise _ExprError("call_not_allowed")
+        except _ExprError:
+            raise
+        except Exception as e:  # noqa: BLE001 — 함수 인자/타입 오류는 표현식 오류로
+            raise _ExprError("eval_error:%s:%s" % (type(e).__name__, str(e)[:80])) from e
+    raise _ExprError("ast_forbidden:%s" % type(node).__name__)
+
+
+def _safe_eval_expr(expr: Any, env: Optional[dict] = None) -> Any:
+    """허용목록 AST 만 평가한다. 금지 구문은 NonRetryableError('safe_eval_blocked:...')."""
+    if not isinstance(expr, str) or not expr.strip():
+        raise NonRetryableError("expr_required")
+    if len(expr) > _EXPR_MAX_LEN:
+        raise NonRetryableError("expr_too_long:%d>%d" % (len(expr), _EXPR_MAX_LEN))
+    env = env if isinstance(env, dict) else {}
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as e:
+        raise NonRetryableError("expr_syntax_error:%s" % (e.msg or "syntax")) from e
+    except (ValueError, MemoryError, RecursionError) as e:
+        raise NonRetryableError("expr_parse_error:%s" % type(e).__name__) from e
+    try:
+        _expr_validate(tree, env)
+        val = _expr_eval(tree, env)
+    except _ExprError as e:
+        raise NonRetryableError("safe_eval_blocked:%s" % e) from e
+    except RecursionError as e:
+        raise NonRetryableError("safe_eval_blocked:too_deep") from e
+    try:
+        return _deep_plain(val)
+    except Exception as e:  # noqa: BLE001
+        raise NonRetryableError("expr_result_unserializable") from e
+
+
+def _handle_safe_eval_expr(payload: dict, ctx: JobContext) -> dict:
+    _maybe_delay(payload, ctx)
+    t0 = time.time()
+    expr = payload.get("expr")
+    if not isinstance(expr, str) or not expr.strip():
+        raise NonRetryableError("expr_required")
+    env = payload.get("vars")
+    if env is None:
+        env = payload.get("context")
+    if env is None:
+        env = payload.get("data")
+    if env is None:
+        env = {}
+    if not isinstance(env, dict):
+        raise NonRetryableError("expr_vars_must_be_object")
+    if len(compact_json(env).encode("utf-8")) > 256 * 1024:
+        raise NonRetryableError("expr_vars_too_large")
+    val = _safe_eval_expr(expr, env)
+    return {
+        "ok": True, "kind": "safe_eval_expr", "worker_id": ctx.worker_id, "node": ctx.node,
+        "expr": expr, "result": val,
+        "result_type": ("null" if val is None else "bool" if isinstance(val, bool)
+                        else "number" if isinstance(val, (int, float)) else "string" if isinstance(val, str)
+                        else "array" if isinstance(val, list) else "object" if isinstance(val, dict) else type(val).__name__),
+        "elapsed_ms": round((time.time() - t0) * 1000, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# verify / multi_probe — 배치 HTTP 상태·헤더·지연·TLS 만료·리다이렉트·내용 검증
+# ---------------------------------------------------------------------------
+def _verify_one(ctx: JobContext, spec: dict, *, timeout: float, max_bytes: int,
+                capture_tls: bool) -> dict:
+    url = str(spec.get("url") or "").strip()
+    if not url:
+        raise NonRetryableError("verify_url_required")
+    method = str(spec.get("method") or "GET").strip().upper()
+    if method not in ("GET", "HEAD"):
+        method = "GET"
+    t0 = time.time()
+    try:
+        res = _ctx_fetch(ctx, url, timeout=timeout, max_bytes=max_bytes,
+                         method=method, capture_tls=capture_tls)
+    except SSRFBlocked:
+        raise
+    except JobCancelled:
+        raise
+    except Exception as e:  # noqa: BLE001 — 개별 URL 실패는 결과에 기록
+        return {"url": url, "ok": False, "status": None,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+    ms = (time.time() - t0) * 1000.0
+    body = res.get("body")
+    if isinstance(body, str):
+        text = body
+    else:
+        text = _decode_body(body or b"", res.get("content_type", ""))[0]
+    checks: dict[str, Any] = {}
+    checks_ok, base_checks = _run_light_checks(spec, int(res.get("status") or 0), text)
+    checks.update(base_checks)
+    ok = bool(checks_ok)
+    if spec.get("not_contains") is not None:
+        raw = spec.get("not_contains")
+        items = raw if isinstance(raw, list) else [raw]
+        res_map = {str(s): (str(s) not in text) for s in items}
+        passed = all(res_map.values())
+        checks["not_contains"] = {"passed": passed, "results": res_map}
+        ok = ok and passed
+    if isinstance(spec.get("headers"), dict) and spec["headers"]:
+        got = {str(k).lower(): str(v) for k, v in (res.get("headers") or {}).items()}
+        hres = {}
+        for hname, hval in list(spec["headers"].items())[:30]:
+            hn = str(hname).lower()
+            present = hn in got
+            if hval is None:
+                passed = present
+            elif isinstance(hval, bool):
+                passed = present == hval
+            else:
+                hv = str(hval)
+                passed = present and (got[hn] == hv or hv.lower() in got[hn].lower())
+            hres[str(hname)] = {"passed": passed, "present": present,
+                                "expected": hval, "actual": got.get(hn)}
+        passed = all(v["passed"] for v in hres.values())
+        checks["headers"] = {"passed": passed, "results": hres}
+        ok = ok and passed
+    if spec.get("max_ms") is not None:
+        try:
+            lim = float(spec["max_ms"])
+        except (TypeError, ValueError):
+            raise NonRetryableError("verify_bad_max_ms")
+        passed = ms <= lim
+        checks["max_ms"] = {"passed": passed, "limit": lim, "actual": round(ms, 1)}
+        ok = ok and passed
+    tls = res.get("tls")
+    if spec.get("min_tls_days") is not None:
+        try:
+            lim_days = int(spec["min_tls_days"])
+        except (TypeError, ValueError):
+            raise NonRetryableError("verify_bad_min_tls_days")
+        days = (tls or {}).get("days_left") if isinstance(tls, dict) else None
+        passed = days is not None and days >= lim_days
+        checks["min_tls_days"] = {"passed": passed, "limit": lim_days, "actual": days,
+                                  "reason": None if days is not None else "no_tls_info"}
+        ok = ok and passed
+    if spec.get("final_url_contains"):
+        passed = str(spec["final_url_contains"]) in str(res.get("final_url") or "")
+        checks["final_url_contains"] = {"passed": passed, "expected": spec["final_url_contains"],
+                                        "actual": res.get("final_url")}
+        ok = ok and passed
+    if spec.get("max_redirects") is not None:
+        try:
+            lim_r = int(spec["max_redirects"])
+        except (TypeError, ValueError):
+            raise NonRetryableError("verify_bad_max_redirects")
+        nr = len(res.get("redirects") or [])
+        passed = nr <= lim_r
+        checks["max_redirects"] = {"passed": passed, "limit": lim_r, "actual": nr}
+        ok = ok and passed
+    out_item: dict[str, Any] = {
+        "url": url, "final_url": res.get("final_url", url), "status": res.get("status"),
+        "ok": bool(ok), "ms": round(ms, 1),
+        "content_type": res.get("content_type", ""),
+        "bytes_read": len(res.get("body") or b"") if not isinstance(res.get("body"), str) else len(res.get("body") or ""),
+        "redirects": len(res.get("redirects") or []),
+        "redirect_chain": [{"status": r.get("status"), "to": r.get("to")} for r in (res.get("redirects") or [])][:5],
+    }
+    if isinstance(tls, dict):
+        out_item["tls_days_left"] = tls.get("days_left")
+        out_item["tls_not_after"] = tls.get("not_after")
+    if res.get("truncated"):
+        out_item["truncated"] = True
+    if checks:
+        out_item["checks"] = checks
+    return out_item
+
+
+def _handle_verify(payload: dict, ctx: JobContext) -> dict:
+    _maybe_delay(payload, ctx)
+    t0 = time.time()
+    raw_urls = payload.get("urls")
+    if raw_urls is None and payload.get("url") is not None:
+        raw_urls = [payload.get("url")]
+    if isinstance(raw_urls, str):
+        raw_urls = [raw_urls]
+    if not isinstance(raw_urls, list) or not raw_urls:
+        raise NonRetryableError("verify_urls_required")
+    if len(raw_urls) > 50:
+        raise NonRetryableError("verify_too_many_urls:%d>50" % len(raw_urls))
+    timeout = _clamp_float(payload.get("timeout_s"), 1.0, 30.0, ctx.http_timeout)
+    max_bytes = _clamp_int(payload.get("max_bytes"), 512, 512 * 1024, 64 * 1024)
+    capture_tls = bool(payload.get("tls", True))
+    results = []
+    common_keys = ("expect_status", "contains", "not_contains", "json_path", "json_equals",
+                   "headers", "max_ms", "min_tls_days", "final_url_contains", "max_redirects", "method")
+    for item in raw_urls:
+        if isinstance(item, str):
+            spec: dict = {"url": item}
+        elif isinstance(item, dict):
+            spec = dict(item)
+        else:
+            raise NonRetryableError("verify_url_item_invalid")
+        for k in common_keys:
+            if k in payload and k not in spec:
+                spec[k] = payload[k]
+        results.append(_verify_one(ctx, spec, timeout=timeout, max_bytes=max_bytes,
+                                   capture_tls=capture_tls))
+    ok_count = sum(1 for r in results if r.get("ok"))
+    out: dict[str, Any] = {
+        "ok": ok_count == len(results), "kind": "verify", "worker_id": ctx.worker_id,
+        "node": ctx.node, "total": len(results), "ok_count": ok_count,
+        "failed_count": len(results) - ok_count, "results": results,
+        "elapsed_ms": round((time.time() - t0) * 1000, 1),
+    }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# rss_sitemap — RSS / Atom / sitemap.xml 파싱·정규화
+# ---------------------------------------------------------------------------
+def _xml_local(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _parse_xml_safe(text: str) -> ET.Element:
+    if len(text) > 4 * 1024 * 1024:
+        raise NonRetryableError("xml_too_large:%d" % len(text))
+    head = text[:20000]
+    if re.search(r"<!\s*(DOCTYPE|ENTITY)", head, re.I):
+        raise NonRetryableError("xml_dtd_forbidden")
+    try:
+        return ET.fromstring(text.strip())
+    except ET.ParseError as e:
+        raise NonRetryableError("xml_parse_error:%s" % str(e)[:120]) from e
+
+
+def _iso_date(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    s = raw.strip()
+    dt = None
+    try:
+        dt = email_utils.parsedate_to_datetime(s)
+    except (TypeError, ValueError, IndexError):
+        dt = None
+    if dt is None:
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            return s[:64]
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _xml_child_text(el: ET.Element, *names: str) -> Optional[str]:
+    want = {n.lower() for n in names}
+    for ch in list(el):
+        if _xml_local(ch.tag) in want:
+            t = " ".join("".join(ch.itertext()).split())
+            return t
+    return None
+
+
+def _xml_children(el: ET.Element, *names: str) -> list:
+    want = {n.lower() for n in names}
+    return [ch for ch in list(el) if _xml_local(ch.tag) in want]
+
+
+def _handle_rss_sitemap(payload: dict, ctx: JobContext) -> dict:
+    _maybe_delay(payload, ctx)
+    t0 = time.time()
+    url = payload.get("url")
+    meta: dict[str, Any] = {}
+    if url:
+        timeout = _clamp_float(payload.get("timeout_s"), 1.0, 30.0, ctx.http_timeout)
+        max_bytes = _clamp_int(payload.get("max_bytes"), 1024, 2 * 1024 * 1024, 1024 * 1024)
+        res = _ctx_fetch(ctx, str(url), timeout=timeout, max_bytes=max_bytes)
+        body = res.get("body") or b""
+        if isinstance(body, str):
+            text = body
+        else:
+            text, _ = _decode_body(body, res.get("content_type", ""))
+        meta = {"url": str(url), "final_url": res.get("final_url"), "status": res.get("status"),
+                "content_type": res.get("content_type"), "bytes_read": len(body) if not isinstance(body, str) else len(body),
+                "truncated": bool(res.get("truncated"))}
+        http_ok = 200 <= int(res.get("status") or 0) < 300
+    else:
+        text = _payload_text(payload, "xml", "content", "text")
+        if text is None:
+            raise NonRetryableError("rss_sitemap_requires_url_or_xml")
+        http_ok = True
+    root = _parse_xml_safe(text)
+    rname = _xml_local(root.tag)
+    limit = _clamp_int(payload.get("limit"), 1, 1000, 50)
+    out: dict[str, Any] = {"ok": True, "kind": "rss_sitemap", "worker_id": ctx.worker_id,
+                           "node": ctx.node, "elapsed_ms": 0.0}
+    out.update(meta)
+    items: list[dict] = []
+    feed_type = "unknown"
+    if rname in ("rss", "rdf"):
+        feed_type = "rss"
+        channels = _xml_children(root, "channel")
+        ch = channels[0] if channels else root
+        out["title"] = _xml_child_text(ch, "title")
+        out["link"] = _xml_child_text(ch, "link")
+        out["description"] = (_xml_child_text(ch, "description") or "")[:1000]
+        out["updated"] = _iso_date(_xml_child_text(ch, "lastBuildDate", "pubDate"))
+        raw_items = _xml_children(ch, "item")
+        for it in raw_items[:limit]:
+            cats = [(c.text or "").strip() for c in _xml_children(it, "category")][:20]
+            enc = _xml_children(it, "enclosure")
+            item = {
+                "title": (_xml_child_text(it, "title") or "")[:500],
+                "link": _xml_child_text(it, "link"),
+                "guid": _xml_child_text(it, "guid"),
+                "published": _iso_date(_xml_child_text(it, "pubDate")),
+                "description": (_xml_child_text(it, "description") or "")[:1000],
+                "author": _xml_child_text(it, "author", "creator") or None,
+                "categories": cats,
+            }
+            if enc:
+                item["enclosure"] = {"url": enc[0].attrib.get("url"), "type": enc[0].attrib.get("type")}
+            items.append(item)
+        out["count"] = len(raw_items)
+        out["items_truncated"] = len(raw_items) > limit
+    elif rname == "feed":
+        feed_type = "atom"
+        out["title"] = _xml_child_text(root, "title")
+        alt = None
+        for lk in _xml_children(root, "link"):
+            if (lk.attrib.get("rel") or "alternate") == "alternate" and lk.attrib.get("href"):
+                alt = lk.attrib.get("href")
+                break
+        out["link"] = alt or _xml_child_text(root, "link")
+        out["description"] = (_xml_child_text(root, "subtitle") or "")[:1000]
+        out["updated"] = _iso_date(_xml_child_text(root, "updated") or _xml_child_text(root, "published"))
+        raw_items = _xml_children(root, "entry")
+        for it in raw_items[:limit]:
+            link = None
+            for lk in _xml_children(it, "link"):
+                if (lk.attrib.get("rel") or "alternate") == "alternate" and lk.attrib.get("href"):
+                    link = lk.attrib.get("href")
+                    break
+            if link is None:
+                lks = _xml_children(it, "link")
+                link = lks[0].attrib.get("href") if lks else None
+            cats = []
+            for c in _xml_children(it, "category"):
+                term = c.attrib.get("term") or (c.text or "")
+                if term:
+                    cats.append(term.strip())
+            authors = _xml_children(it, "author")
+            author = None
+            if authors:
+                author = _xml_child_text(authors[0], "name") or "".join(authors[0].itertext()).strip() or None
+            items.append({
+                "title": (_xml_child_text(it, "title") or "")[:500],
+                "link": link,
+                "id": _xml_child_text(it, "id"),
+                "published": _iso_date(_xml_child_text(it, "published") or _xml_child_text(it, "updated")),
+                "updated": _iso_date(_xml_child_text(it, "updated")),
+                "summary": (_xml_child_text(it, "summary") or "")[:1000],
+                "content": (_xml_child_text(it, "content") or "")[:1000] or None,
+                "author": author,
+                "categories": cats[:20],
+            })
+        out["count"] = len(raw_items)
+        out["items_truncated"] = len(raw_items) > limit
+    elif rname in ("urlset", "sitemapindex"):
+        feed_type = rname
+        locs = _xml_children(root, "url") if rname == "urlset" else _xml_children(root, "sitemap")
+        for it in locs[:limit]:
+            loc = _xml_child_text(it, "loc")
+            if rname == "urlset":
+                items.append({
+                    "loc": loc,
+                    "lastmod": _iso_date(_xml_child_text(it, "lastmod")),
+                    "changefreq": _xml_child_text(it, "changefreq"),
+                    "priority": _xml_child_text(it, "priority"),
+                })
+            else:
+                items.append({"loc": loc, "lastmod": _iso_date(_xml_child_text(it, "lastmod"))})
+        out["count"] = len(locs)
+        out["items_truncated"] = len(locs) > limit
+    else:
+        raise NonRetryableError("rss_sitemap_unrecognized_root:%s" % rname[:40])
+    out["feed_type"] = feed_type
+    out["items"] = items
+    out["ok"] = bool(http_ok)
+    out["elapsed_ms"] = round((time.time() - t0) * 1000, 1)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# extract / html_extract — HTML·XML·JSON·텍스트 구조화 추출
+# ---------------------------------------------------------------------------
+_BLOCK_TAGS = frozenset({
+    "p", "div", "br", "li", "ul", "ol", "tr", "td", "th", "table", "thead", "tbody",
+    "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer",
+    "nav", "aside", "main", "blockquote", "pre", "form", "fieldset", "figure",
+    "figcaption", "dl", "dt", "dd", "hr",
+})
+_SKIP_TEXT_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
+_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input",
+                        "link", "meta", "param", "source", "track", "wbr"})
+_ATTR_EXPR_RE = re.compile(r"^([#.][\w-]+|\[[^\]]+\])*$")
+
+
+class _SelectorCompounds:
+    """아주 단순한 CSS 유사 선택자: 'div.card > span.price[data-x="1"]' 대신 공백 후손만."""
+
+    def __init__(self, selector: str) -> None:
+        if not isinstance(selector, str) or not selector.strip():
+            raise NonRetryableError("extract_bad_selector")
+        if len(selector) > 120:
+            raise NonRetryableError("extract_selector_too_long")
+        self.parts = selector.strip().split()
+        if len(self.parts) > 4:
+            raise NonRetryableError("extract_selector_too_deep")
+        self.compounds = [self._parse_compound(p) for p in self.parts]
+
+    @staticmethod
+    def _parse_compound(text: str) -> dict:
+        m = re.match(r"^([A-Za-z][A-Za-z0-9-]*|\*)?", text)
+        if not m:
+            raise NonRetryableError("extract_bad_selector:%s" % text[:40])
+        tag = (m.group(1) or "*").lower()
+        rest = text[m.end():]
+        if rest and not _ATTR_EXPR_RE.match(rest):
+            raise NonRetryableError("extract_bad_selector:%s" % text[:40])
+        ids, classes, attrs = [], [], []
+        for tok in re.finditer(r"#([\w-]+)|\.([\w-]+)|\[([^\]]+)\]", rest):
+            if tok.group(1):
+                ids.append(tok.group(1))
+            elif tok.group(2):
+                classes.append(tok.group(2))
+            else:
+                expr = tok.group(3).strip()
+                am = re.match(r"^([\w:-]+)\s*(?:([*^$|~]?=)\s*(.*))?$", expr)
+                if not am:
+                    raise NonRetryableError("extract_bad_attr_selector:%s" % expr[:40])
+                aname = am.group(1).lower()
+                op = am.group(2) or ""
+                aval = am.group(3)
+                if aval is not None:
+                    aval = aval.strip()
+                    if len(aval) >= 2 and aval[0] == aval[-1] and aval[0] in ("'", '"'):
+                        aval = aval[1:-1]
+                attrs.append((aname, op, aval))
+        return {"tag": tag, "ids": ids, "classes": classes, "attrs": attrs}
+
+    def match_compound(self, idx: int, tag: str, attrs: dict) -> bool:
+        c = self.compounds[idx]
+        if c["tag"] != "*" and c["tag"] != tag:
+            return False
+        for i in c["ids"]:
+            if attrs.get("id") != i:
+                return False
+        if c["classes"]:
+            have = set((attrs.get("class") or "").split())
+            if not all(cl in have for cl in c["classes"]):
+                return False
+        for aname, op, aval in c["attrs"]:
+            if aname not in attrs:
+                return False
+            if op:
+                got = attrs.get(aname) or ""
+                if op == "=" and got != aval:
+                    return False
+                if op == "*=" and (aval or "") not in got:
+                    return False
+                if op == "^=" and not got.startswith(aval or ""):
+                    return False
+                if op == "$=" and not got.endswith(aval or ""):
+                    return False
+                if op == "~=" and (aval or "") not in got.split():
+                    return False
+                if op == "|=" and not (got == aval or got.startswith((aval or "") + "-")):
+                    return False
+        return True
+
+
+class _ExtractParser(HTMLParser):
+    """HTML 구조 추출: title/h1-h6/meta/canonical/links/json-ld/clean text/선택자."""
+
+    def __init__(self, selectors: Optional[list] = None, max_links: int = 50) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title_parts: list[str] = []
+        self._in_title = False
+        self.lang: Optional[str] = None
+        self.meta: dict[str, str] = {}
+        self.canonical: Optional[str] = None
+        self.headings: dict[str, list[str]] = {t: [] for t in ("h1", "h2", "h3", "h4", "h5", "h6")}
+        self._h_tag: Optional[str] = None
+        self._h_parts: list[str] = []
+        self.links: list[dict] = []
+        self._link: Optional[dict] = None
+        self.link_count = 0
+        self._max_links = max_links
+        self.text_parts: list[str] = []
+        self._skip_depth = 0
+        self._in_ld = False
+        self._ld_parts: list[str] = []
+        self.json_ld: list[Any] = []
+        self._stack: list[dict] = []
+        # 선택자 상태
+        self.selectors: list[dict] = []
+        for s in selectors or []:
+            if not isinstance(s, dict) or not s.get("name") or not s.get("selector"):
+                raise NonRetryableError("extract_selector_spec_invalid")
+            self.selectors.append({
+                "name": str(s["name"])[:60],
+                "chain": _SelectorCompounds(str(s["selector"])),
+                "attr": (str(s["attr"]) if s.get("attr") else None),
+                "limit": _clamp_int(s.get("limit"), 1, 200, 25),
+                "regex": (str(s["regex"]) if s.get("regex") else None),
+                "results": [],
+                "count": 0,
+            })
+        self._sel_top = [0] * len(self.selectors)
+
+    def _push_nl(self) -> None:
+        if self.text_parts and self.text_parts[-1] not in ("\n",):
+            self.text_parts.append("\n")
+        elif not self.text_parts:
+            self.text_parts.append("\n")
+
+    def _handle_start(self, tag: str, attrs_list: list) -> None:
+        tag = tag.lower()
+        attrs = {}
+        for k, v in attrs_list:
+            kl = str(k).lower()
+            if kl not in attrs:
+                attrs[kl] = "" if v is None else str(v)
+        if tag == "html" and attrs.get("lang") and self.lang is None:
+            self.lang = attrs["lang"][:40]
+        if tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            key = (attrs.get("property") or attrs.get("name") or attrs.get("http-equiv") or "").strip().lower()
+            content = attrs.get("content")
+            if key and content is not None and key not in self.meta and len(self.meta) < 150:
+                self.meta[key[:80]] = content[:1000]
+        elif tag == "link":
+            rel = (attrs.get("rel") or "").lower().split()
+            if "canonical" in rel and attrs.get("href") and self.canonical is None:
+                self.canonical = attrs["href"][:1000]
+        elif tag == "a":
+            if self._link is None and attrs.get("href"):
+                self._link = {"href": attrs["href"].strip()[:1000],
+                              "rel": (attrs.get("rel") or "")[:80], "parts": []}
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._h_tag = tag
+            self._h_parts = []
+        elif tag == "script":
+            if "ld+json" in (attrs.get("type") or "").lower():
+                self._in_ld = True
+                self._ld_parts = []
+        if tag in _SKIP_TEXT_TAGS:
+            self._skip_depth += 1
+        if tag in _BLOCK_TAGS:
+            self._push_nl()
+        # 선택자 매칭 상태
+        levels = [0] * len(self.selectors)
+        matched = []
+        for si, sel in enumerate(self.selectors):
+            top = self._sel_top[si]
+            chain_obj = sel["chain"]
+            ncomp = len(chain_obj.compounds)
+            # 조상이 이미 체인을 완성했으면 이 요소부터 새 매칭을 시작한다(중첩 매칭 허용).
+            lvl = 0 if top >= ncomp else top
+            if lvl < ncomp and chain_obj.match_compound(lvl, tag, attrs):
+                lvl += 1
+            levels[si] = lvl
+            if lvl == ncomp:
+                matched.append(si)
+        self._stack.append({"tag": tag, "attrs": attrs, "levels": levels,
+                            "matched": matched, "text_start": len(self.text_parts),
+                            "prev_top": list(self._sel_top)})
+        for si, lvl in enumerate(levels):
+            if lvl > self._sel_top[si]:
+                self._sel_top[si] = lvl
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        self._handle_start(tag, attrs)
+        if tag.lower() in _VOID_TAGS:
+            self._handle_end(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        self._handle_start(tag, attrs)
+        self._handle_end(tag)
+
+    def _handle_end(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag == "title":
+            self._in_title = False
+        if tag == "a" and self._link is not None:
+            self.links.append({"href": self._link["href"], "rel": self._link["rel"],
+                               "text": " ".join(" ".join(self._link["parts"]).split())[:300]})
+            self.link_count += 1
+            self._link = None
+        if tag == self._h_tag and self._h_tag is not None:
+            txt = " ".join(" ".join(self._h_parts).split())[:300]
+            if txt and len(self.headings[self._h_tag]) < 50:
+                self.headings[self._h_tag].append(txt)
+            self._h_tag = None
+            self._h_parts = []
+        if tag == "script" and self._in_ld:
+            raw = "".join(self._ld_parts).strip()
+            if raw and len(self.json_ld) < 5:
+                try:
+                    val = json.loads(raw)
+                    self.json_ld.append(_trim_json(val, 4000, 0))
+                except ValueError:
+                    self.json_ld.append({"raw": raw[:1000]})
+            self._in_ld = False
+            self._ld_parts = []
+        if tag in _SKIP_TEXT_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        if tag in _BLOCK_TAGS:
+            self._push_nl()
+        # 스택에서 이 태그까지 pop(불일치 HTML 관대 처리)
+        idx = None
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i]["tag"] == tag:
+                idx = i
+                break
+        if idx is None:
+            return
+        while len(self._stack) > idx:
+            fr = self._stack.pop()
+            self._sel_top = fr["prev_top"]
+            for si in fr["matched"]:
+                sel = self.selectors[si]
+                if sel["count"] >= sel["limit"]:
+                    continue
+                raw_text = "".join(self.text_parts[fr["text_start"]:])
+                txt = " ".join(raw_text.split())[:500]
+                if sel["attr"]:
+                    val = fr["attrs"].get(sel["attr"].lower(), "")
+                    val = val[:500]
+                    if sel["regex"]:
+                        try:
+                            mm = re.search(sel["regex"], val)
+                        except re.error:
+                            raise NonRetryableError("extract_selector_bad_regex")
+                        val = (mm.group(0) if mm else "")
+                    sel["results"].append(val)
+                else:
+                    item = {"text": txt,
+                            "attrs": {k[:40]: v[:300] for k, v in list(fr["attrs"].items())[:12]}}
+                    if sel["regex"]:
+                        try:
+                            mm = re.search(sel["regex"], txt)
+                        except re.error:
+                            raise NonRetryableError("extract_selector_bad_regex")
+                        item["regex_match"] = mm.group(0) if mm else None
+                    sel["results"].append(item)
+                sel["count"] += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        self._handle_end(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._in_ld:
+            self._ld_parts.append(data)
+        if self._link is not None:
+            self._link["parts"].append(data)
+        if self._h_tag is not None:
+            self._h_parts.append(data)
+        if self._skip_depth == 0:
+            self.text_parts.append(data)
+
+    def clean_text(self) -> str:
+        raw = "".join(self.text_parts)
+        lines = []
+        for line in raw.split("\n"):
+            line = re.sub(r"[ \t\r\f\v\u00a0]+", " ", line).strip()
+            if line:
+                lines.append(line)
+        # 중복 빈 줄 제거(이미 빈 줄 제외)
+        return "\n".join(lines)
+
+
+def _trim_json(v: Any, str_limit: int = 2000, depth: int = 0) -> Any:
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    if isinstance(v, str):
+        return v if len(v) <= str_limit else v[:str_limit] + "...[truncated]"
+    if isinstance(v, list):
+        if depth >= 4:
+            return "[...%d items]" % len(v)
+        out = [_trim_json(x, str_limit, depth + 1) for x in v[:50]]
+        if len(v) > 50:
+            out.append("...[%d more]" % (len(v) - 50))
+        return out
+    if isinstance(v, dict):
+        if depth >= 4:
+            return "{...%d keys}" % len(v)
+        outd = {}
+        for k, x in list(v.items())[:50]:
+            outd[str(k)[:80]] = _trim_json(x, str_limit, depth + 1)
+        if len(v) > 50:
+            outd["..."] = "%d more keys" % (len(v) - 50)
+        return outd
+    return str(v)[:str_limit]
+
+
+def _regex_flags(spec: Any) -> int:
+    flags = 0
+    s = str(spec or "")
+    if "i" in s:
+        flags |= re.IGNORECASE
+    if "m" in s:
+        flags |= re.MULTILINE
+    if "s" in s:
+        flags |= re.DOTALL
+    return flags
+
+
+def _apply_regex_fields(rules: Any, text: str) -> dict:
+    """rules: {name: pattern} 또는 {name: {pattern, group, all, flags}} 또는 list."""
+    out: dict[str, Any] = {}
+    if not rules:
+        return out
+    items: list[tuple[str, Any]] = []
+    if isinstance(rules, dict):
+        items = [(str(k), v) for k, v in list(rules.items())[:50]]
+    elif isinstance(rules, list):
+        for r in rules[:50]:
+            if isinstance(r, dict) and r.get("name") and r.get("pattern") is not None:
+                items.append((str(r["name"]), r))
+    for name, spec in items:
+        if isinstance(spec, str):
+            spec = {"pattern": spec}
+        if not isinstance(spec, dict):
+            raise NonRetryableError("extract_regex_spec_invalid:%s" % name[:40])
+        pat = spec.get("pattern")
+        if not isinstance(pat, str) or not pat or len(pat) > 300:
+            raise NonRetryableError("extract_regex_pattern_invalid:%s" % name[:40])
+        try:
+            rx = re.compile(pat, _regex_flags(spec.get("flags")))
+        except re.error as e:
+            raise NonRetryableError("extract_regex_compile_error:%s" % str(e)[:80]) from e
+        grp = _clamp_int(spec.get("group"), 0, 20, 1 if rx.groups else 0)
+        source = text[:300000]
+        if spec.get("all"):
+            found = []
+            for m in rx.finditer(source):
+                try:
+                    val = m.group(grp)
+                except IndexError:
+                    val = m.group(0)
+                found.append(val[:500] if isinstance(val, str) else val)
+                if len(found) >= 100:
+                    break
+            out[name] = found
+        else:
+            m = rx.search(source)
+            val = None
+            if m:
+                try:
+                    val = m.group(grp)
+                except IndexError:
+                    val = m.group(0)
+            out[name] = (val[:500] if isinstance(val, str) else val)
+    return out
+
+
+def _extract_json_mode(text: str, payload: dict) -> dict:
+    try:
+        obj = json.loads(text)
+    except ValueError as e:
+        raise NonRetryableError("extract_json_parse_error:%s" % str(e)[:100]) from e
+    out: dict[str, Any] = {"json_type": type(obj).__name__}
+    if isinstance(obj, dict):
+        out["keys"] = [str(k)[:100] for k in list(obj.keys())[:100]]
+        out["length"] = len(obj)
+    elif isinstance(obj, list):
+        out["length"] = len(obj)
+        ik = set()
+        for it in obj[:30]:
+            if isinstance(it, dict):
+                ik.update(str(k) for k in it.keys())
+        out["item_keys"] = sorted(ik)[:100]
+    fields = payload.get("fields") if payload.get("fields") is not None else payload.get("json_fields")
+    if isinstance(fields, dict):
+        res: dict[str, Any] = {}
+        for name, path in list(fields.items())[:100]:
+            if isinstance(path, list):
+                arr = []
+                for p in path[:20]:
+                    ex, val = _json_path_get(obj, str(p))
+                    arr.append({"path": str(p), "exists": ex, "value": _trim_json(val) if ex else None})
+                res[str(name)] = arr
+            else:
+                ex, val = _json_path_get(obj, str(path))
+                res[str(name)] = {"exists": ex, "value": _trim_json(val) if ex else None}
+        out["fields"] = res
+    elif isinstance(fields, list):
+        out["fields"] = {}
+        for p in fields[:100]:
+            ex, val = _json_path_get(obj, str(p))
+            out["fields"][str(p)] = {"exists": ex, "value": _trim_json(val) if ex else None}
+    if payload.get("array_path"):
+        path = str(payload["array_path"])
+        ex, arr = _json_path_get(obj, path)
+        base = arr if (ex and isinstance(arr, list)) else []
+        n = len(base)
+        off = _clamp_int(payload.get("array_offset"), 0, max(0, n), 0)
+        max_items = _clamp_int(payload.get("max_items"), 1, 500, 50)
+        out["array"] = {"path": path, "length": n, "offset": off,
+                        "items": [_trim_json(x) for x in base[off:off + max_items]]}
+        out["array_truncated"] = (off + max_items) < n
+    return out
+
+
+def _extract_xml_mode(text: str, payload: dict) -> dict:
+    root = _parse_xml_safe(text)
+
+    def node(el: ET.Element, depth: int) -> dict:
+        kids = list(el)
+        d: dict[str, Any] = {"tag": _xml_local(el.tag), "text": " ".join("".join(el.itertext()).split())[:500]}
+        if el.attrib:
+            d["attrs"] = {str(k)[:60]: str(v)[:200] for k, v in list(el.attrib.items())[:12]}
+        if kids and depth < 3:
+            d["children"] = [node(c, depth + 1) for c in kids[:40]]
+            if len(kids) > 40:
+                d["children_more"] = len(kids) - 40
+        elif kids:
+            d["children_count"] = len(kids)
+        return d
+
+    out: dict[str, Any] = {"xml_root": node(root, 0)}
+    rf = payload.get("regex_fields") or payload.get("xml_fields")
+    if rf:
+        out["regex_fields"] = _apply_regex_fields(rf, text)
+    return out
+
+
+def _handle_extract(payload: dict, ctx: JobContext) -> dict:
+    _maybe_delay(payload, ctx)
+    t0 = time.time()
+    url = payload.get("url")
+    meta: dict[str, Any] = {}
+    charset: Optional[str] = None
+    if url:
+        timeout = _clamp_float(payload.get("timeout_s"), 1.0, 30.0, ctx.http_timeout)
+        max_bytes = _clamp_int(payload.get("max_bytes"), 1024, MAX_FETCH_BYTES, 1024 * 1024)
+        res = _ctx_fetch(ctx, str(url), timeout=timeout, max_bytes=max_bytes)
+        body = res.get("body") or b""
+        if isinstance(body, str):
+            text = body
+            ctype = res.get("content_type", "") or ""
+        else:
+            text, charset = _decode_body(body, res.get("content_type", "") or "")
+            ctype = res.get("content_type", "") or ""
+        meta = {"url": str(url), "final_url": res.get("final_url"), "status": res.get("status"),
+                "content_type": ctype, "bytes_read": len(body) if not isinstance(body, str) else len(body.encode("utf-8", "replace")),
+                "truncated": bool(res.get("truncated"))}
+        http_ok = 200 <= int(res.get("status") or 0) < 300
+    else:
+        text = _payload_text(payload, "html", "content", "body", "text")
+        if text is None:
+            raise NonRetryableError("extract_requires_url_or_html")
+        ctype = ""
+        http_ok = True
+    max_text_chars = _clamp_int(payload.get("max_text_chars"), 1, 100000, 5000)
+    max_links = _clamp_int(payload.get("max_links"), 0, 500, 50)
+    itype = str(payload.get("input_type") or "auto").strip().lower()
+    if itype not in ("auto", "html", "json", "xml", "text"):
+        raise NonRetryableError("extract_bad_input_type:%s" % itype[:20])
+    if itype == "auto":
+        ctl = ctype.lower()
+        head = text.lstrip()[:200].lower()
+        if "json" in ctl or head.startswith("{") or head.startswith("["):
+            itype = "json"
+        elif "html" in ctl or head.startswith("<!doctype html") or head.startswith("<html"):
+            itype = "html"
+        elif "xml" in ctl or head.startswith("<?xml") or head.startswith("<rss") or head.startswith("<feed") or head.startswith("<urlset"):
+            itype = "xml"
+        elif head.startswith("<"):
+            itype = "html"
+        else:
+            itype = "text"
+    out: dict[str, Any] = {"ok": bool(http_ok), "kind": "extract", "worker_id": ctx.worker_id,
+                           "node": ctx.node, "source_type": itype}
+    out.update(meta)
+    if charset:
+        out["charset"] = charset
+    if itype == "json":
+        out.update(_extract_json_mode(text, payload))
+    elif itype == "xml":
+        out.update(_extract_xml_mode(text, payload))
+    elif itype == "html":
+        selectors = payload.get("selectors")
+        if selectors is not None and not isinstance(selectors, list):
+            raise NonRetryableError("extract_selectors_must_be_list")
+        parser = _ExtractParser(selectors=selectors, max_links=max_links)
+        try:
+            parser.feed(text)
+            parser.close()
+        except NonRetryableError:
+            raise
+        except Exception as e:  # noqa: BLE001 — 깨진 HTML 관대 처리
+            out["parse_warning"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+        base_url = str(meta.get("final_url") or url or "")
+        links = []
+        seen = set()
+        for lk in parser.links:
+            href = lk["href"]
+            if not href or href.startswith(("javascript:", "data:", "mailto:", "tel:")):
+                continue
+            if base_url:
+                resolved = urllib.parse.urljoin(base_url, href)
+                if not resolved.lower().startswith(("http://", "https://")):
+                    continue
+            else:
+                # 인라인 HTML(기준 URL 없음): 상대 경로는 그대로 둔다(앵커 # 제외).
+                resolved = href
+                if resolved.startswith("#"):
+                    continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if len(links) < max_links:
+                links.append({"href": resolved[:1000], "text": lk["text"]})
+        title = " ".join("".join(parser.title_parts).split())[:300]
+        meta_d = parser.meta
+        desc = (meta_d.get("description") or meta_d.get("og:description")
+                or meta_d.get("twitter:description") or "")[:1000]
+        og = {k: v[:1000] for k, v in meta_d.items() if k.startswith("og:") or k.startswith("twitter:")}
+        canonical = urllib.parse.urljoin(base_url, parser.canonical) if parser.canonical else None
+        clean = parser.clean_text()
+        out.update({
+            "title": title, "description": desc, "lang": parser.lang,
+            "canonical": canonical, "og": og,
+            "meta": {k: v[:500] for k, v in meta_d.items()},
+            "headings": parser.headings,
+            "links": links, "links_total": parser.link_count,
+            "links_truncated": parser.link_count > max_links,
+            "json_ld": parser.json_ld,
+            "text": clean[:max_text_chars],
+            "text_chars_total": len(clean),
+            "text_truncated": len(clean) > max_text_chars,
+            "word_count": len(re.findall(r"\S+", clean)),
+        })
+        if parser.selectors:
+            out["selected"] = {s["name"]: s["results"] for s in parser.selectors}
+        rf = payload.get("regex_fields")
+        if rf:
+            out["regex_fields"] = _apply_regex_fields(rf, clean)
+    else:
+        clean = re.sub(r"[ \t\r\f\v]+", " ", text).strip()
+        out.update({"text": clean[:max_text_chars], "text_chars_total": len(clean),
+                    "text_truncated": len(clean) > max_text_chars,
+                    "word_count": len(re.findall(r"\S+", clean)),
+                    "line_count": len([l for l in clean.split("\n") if l.strip()])})
+        rf = payload.get("regex_fields")
+        if rf:
+            out["regex_fields"] = _apply_regex_fields(rf, clean)
+    out["elapsed_ms"] = round((time.time() - t0) * 1000, 1)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# transform / batch_compute — 선언적 JSON/CSV/텍스트 변환 파이프라인
+# ---------------------------------------------------------------------------
+def _row_get(row: Any, path: Any) -> tuple[bool, Any]:
+    if path is None:
+        return True, row
+    if isinstance(row, dict):
+        return _json_path_get(row, str(path))
+    return False, None
+
+
+def _row_ensure_dict(row: Any) -> dict:
+    if isinstance(row, dict):
+        return dict(row)
+    return {"value": row}
+
+
+def _to_float(v: Any) -> Optional[float]:
+    n = _expr_num(v)
+    if isinstance(n, (int, float)) and not isinstance(n, bool):
+        return float(n)
+    return None
+
+
+def _cmp_values(cmp_: str, val: Any, target: Any) -> bool:
+    if cmp_ == "eq":
+        return val == target
+    if cmp_ == "ne":
+        return val != target
+    if cmp_ in ("gt", "gte", "lt", "lte"):
+        a, b = _to_float(val), _to_float(target)
+        if a is None or b is None:
+            a, b = (val if isinstance(val, str) else None), (target if isinstance(target, str) else None)
+            if a is None or b is None:
+                return False
+        return {"gt": a > b, "gte": a >= b, "lt": a < b, "lte": a <= b}[cmp_]
+    if cmp_ in ("contains", "not_contains"):
+        if isinstance(val, (list, tuple, set, dict)):
+            ok = target in val
+        else:
+            ok = str(target) in str(val if val is not None else "")
+        return ok if cmp_ == "contains" else not ok
+    if cmp_ == "startswith":
+        return isinstance(val, str) and val.startswith(str(target))
+    if cmp_ == "endswith":
+        return isinstance(val, str) and val.endswith(str(target))
+    if cmp_ in ("in", "not_in"):
+        try:
+            ok = val in target
+        except TypeError:
+            ok = False
+        return ok if cmp_ == "in" else not ok
+    if cmp_ == "regex":
+        try:
+            return re.search(str(target), str(val if val is not None else "")) is not None
+        except re.error as e:
+            raise NonRetryableError("transform_bad_regex:%s" % str(e)[:80]) from e
+    if cmp_ in ("exists", "not_null"):
+        return val is not None
+    if cmp_ == "missing":
+        return val is None
+    if cmp_ == "empty":
+        return val in (None, "", [], {})
+    if cmp_ == "nonempty":
+        return val not in (None, "", [], {})
+    if cmp_ == "between":
+        if not isinstance(target, (list, tuple)) or len(target) != 2:
+            raise NonRetryableError("transform_between_needs_pair")
+        a = _to_float(val)
+        lo, hi = _to_float(target[0]), _to_float(target[1])
+        return a is not None and lo is not None and hi is not None and lo <= a <= hi
+    raise NonRetryableError("transform_unknown_cmp:%s" % cmp_[:30])
+
+
+def _cond_match(row: Any, cond: Any, depth: int = 0) -> bool:
+    if depth > 10:
+        raise NonRetryableError("transform_condition_too_deep")
+    if isinstance(cond, bool):
+        return cond
+    if not isinstance(cond, dict):
+        raise NonRetryableError("transform_bad_condition")
+    if "all" in cond:
+        return all(_cond_match(row, c, depth + 1) for c in (cond["all"] or []))
+    if "any" in cond:
+        return any(_cond_match(row, c, depth + 1) for c in (cond["any"] or []))
+    if "not" in cond:
+        return not _cond_match(row, cond["not"], depth + 1)
+    if "expr" in cond:
+        env = _row_ensure_dict(row)
+        return bool(_safe_eval_expr(str(cond["expr"]), env))
+    if "field" in cond:
+        ex, val = _row_get(row, cond["field"])
+        cmp_ = str(cond.get("cmp") or cond.get("op") or "eq").lower()
+        return _cmp_values(cmp_, val if ex else None, cond.get("value"))
+    raise NonRetryableError("transform_bad_condition")
+
+
+def _transform_input(payload: dict) -> tuple[list, str]:
+    if isinstance(payload.get("rows"), list):
+        rows = list(payload["rows"])
+        source = "rows"
+    elif isinstance(payload.get("data"), list):
+        rows = list(payload["data"])
+        source = "data"
+    elif isinstance(payload.get("data"), dict):
+        rows = [payload["data"]]
+        source = "data"
+    elif isinstance(payload.get("csv"), str):
+        csv_text = payload["csv"]
+        if len(csv_text) > 1024 * 1024:
+            raise NonRetryableError("transform_csv_too_large:%d" % len(csv_text))
+        delim = str(payload.get("delimiter") or payload.get("csv_delimiter") or
+                    ("," if csv_text.count(",") >= csv_text.count("\t") else "\t"))[:1] or ","
+        has_header = payload.get("has_header", True)
+        reader = csv.reader(io.StringIO(csv_text), delimiter=delim)
+        all_rows = []
+        try:
+            for r in reader:
+                all_rows.append(r)
+                if len(all_rows) > _MAX_ROWS + 1:
+                    raise NonRetryableError("transform_too_many_rows:%d" % _MAX_ROWS)
+        except csv.Error as e:
+            raise NonRetryableError("transform_csv_error:%s" % str(e)[:100]) from e
+        rows = []
+        if all_rows:
+            if has_header:
+                header = [h.lstrip("\ufeff").strip() or ("col%d" % (i + 1)) for i, h in enumerate(all_rows[0])]
+                data_rows = all_rows[1:]
+            else:
+                header = ["col%d" % (i + 1) for i in range(len(all_rows[0]))]
+                data_rows = all_rows
+            seen: dict[str, int] = {}
+            hdr: list[str] = []
+            for h in header:
+                if h in seen:
+                    seen[h] += 1
+                    hdr.append("%s_%d" % (h, seen[h]))
+                else:
+                    seen[h] = 1
+                    hdr.append(h)
+            for r in data_rows:
+                d = {hdr[i]: (r[i] if i < len(r) else "") for i in range(len(hdr))}
+                rows.append(d)
+        source = "csv"
+    elif isinstance(payload.get("jsonl"), str):
+        rows = []
+        for i, line in enumerate(payload["jsonl"].splitlines()):
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError as e:
+                raise NonRetryableError("transform_jsonl_parse_error:line%d" % (i + 1)) from e
+            if len(rows) > _MAX_ROWS:
+                raise NonRetryableError("transform_too_many_rows:%d" % _MAX_ROWS)
+        source = "jsonl"
+    elif isinstance(payload.get("lines"), list):
+        rows = [{"line": str(x)[:_MAX_TEXT_FIELD], "index": i} for i, x in enumerate(payload["lines"][:_MAX_ROWS])]
+        source = "lines"
+    elif isinstance(payload.get("text"), str):
+        lines = payload["text"].splitlines()
+        if len(lines) > _MAX_ROWS:
+            raise NonRetryableError("transform_too_many_rows:%d" % _MAX_ROWS)
+        rows = [{"line": ln, "index": i} for i, ln in enumerate(lines)]
+        source = "text"
+    else:
+        raise NonRetryableError("transform_input_required")
+    if len(rows) > _MAX_ROWS:
+        raise NonRetryableError("transform_too_many_rows:%d>%d" % (len(rows), _MAX_ROWS))
+    return rows, source
+
+
+def _agg_compute(spec: Any, rows: list, row_vals: list) -> Any:
+    if isinstance(spec, str):
+        spec = {"fn": spec}
+    if not isinstance(spec, dict):
+        raise NonRetryableError("transform_bad_agg")
+    fn = str(spec.get("fn") or "count").lower()
+    field = spec.get("field")
+    if field is None:
+        vals = row_vals
+    else:
+        vals = []
+        for r in rows:
+            ex, v = _row_get(r, field)
+            vals.append(v if ex else None)
+    nonnull = [v for v in vals if v is not None]
+    if fn == "count":
+        return len(vals) if field is None else len(nonnull)
+    if fn in ("count_distinct", "distinct", "nunique"):
+        keys = []
+        seen = set()
+        for v in nonnull:
+            k = v if isinstance(v, (str, int, float, bool)) else json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
+            if k not in seen:
+                seen.add(k)
+                keys.append(v)
+        if spec.get("list"):
+            return [_trim_json(x, 300, 0) for x in keys[:200]]
+        return len(keys)
+    if fn in ("sum", "avg", "mean", "min", "max", "median"):
+        nums = [x for x in (_to_float(v) for v in nonnull) if x is not None]
+        if not nums:
+            return None
+        if fn == "sum":
+            s = sum(nums)
+            return int(s) if all(float(x).is_integer() for x in nums) and s == int(s) else round(s, 6)
+        if fn in ("avg", "mean"):
+            return round(sum(nums) / len(nums), 6)
+        if fn == "min":
+            return min(nums)
+        if fn == "max":
+            return max(nums)
+        sn = sorted(nums)
+        m = len(sn)
+        return sn[m // 2] if m % 2 else round((sn[m // 2 - 1] + sn[m // 2]) / 2, 6)
+    if fn in ("first", "last"):
+        seq = nonnull if field is not None else vals
+        if not seq:
+            return None
+        return _trim_json(seq[0] if fn == "first" else seq[-1], 500, 0)
+    if fn == "join":
+        sep = str(spec.get("sep", ","))[:10]
+        return sep.join(str(v) for v in nonnull[:1000])[:5000]
+    if fn == "min_str":
+        return min((str(v) for v in nonnull), default=None)
+    if fn == "max_str":
+        return max((str(v) for v in nonnull), default=None)
+    raise NonRetryableError("transform_unknown_agg:%s" % fn[:30])
+
+
+def _normalize_rule(val: str, rules: list) -> str:
+    out = val
+    for rule in rules:
+        if rule == "trim":
+            out = out.strip()
+        elif rule == "lstrip":
+            out = out.lstrip()
+        elif rule == "rstrip":
+            out = out.rstrip()
+        elif rule == "lower":
+            out = out.lower()
+        elif rule == "upper":
+            out = out.upper()
+        elif rule == "title":
+            out = out.title()
+        elif rule == "collapse_ws":
+            out = re.sub(r"\s+", " ", out)
+        elif rule == "digits_only":
+            out = re.sub(r"\D+", "", out)
+        elif rule == "remove_accents":
+            out = "".join(c for c in unicodedata.normalize("NFKD", out) if not unicodedata.combining(c))
+        elif rule == "strip_tags":
+            out = re.sub(r"<[^>]{0,500}>", " ", out)
+        else:
+            raise NonRetryableError("transform_unknown_rule:%s" % str(rule)[:30])
+    return out
+
+
+def _url_normalize_one(u: str, strip_utm: bool = True) -> Optional[str]:
+    try:
+        p = urllib.parse.urlsplit(u.strip())
+    except ValueError:
+        return None
+    scheme = (p.scheme or "").lower()
+    if not scheme or not p.hostname:
+        return None
+    host = p.hostname.lower().rstrip(".")
+    port = p.port
+    netloc = host
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        netloc = "%s:%d" % (host, port)
+    if p.username:
+        netloc = p.username + ("@" + netloc)
+    path = p.path or "/"
+    pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    if strip_utm:
+        pairs = [(k, v) for k, v in pairs if not (k.lower().startswith("utm_") or k.lower() in ("fbclid", "gclid", "yclid"))]
+    pairs.sort(key=lambda kv: (kv[0], kv[1]))
+    query = urllib.parse.urlencode(pairs)
+    return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
+
+
+def _transform_apply(name: str, rows: list, op: dict) -> list:
+    if name == "filter":
+        cond = op.get("where")
+        if cond is None:
+            cond = op.get("cond")
+        if cond is None and "expr" in op:
+            cond = {"expr": op["expr"]}
+        if cond is None:
+            raise NonRetryableError("transform_filter_needs_where_or_expr")
+        return [r for r in rows if _cond_match(r, cond)]
+    if name in ("map", "compute", "add_fields"):
+        set_exprs: dict[str, Any] = {}
+        for k, v in list((op.get("set") or op.get("fields") or {}).items())[:50]:
+            set_exprs[str(k)] = v
+        for k, v in list((op.get("exprs") or {}).items())[:50]:
+            set_exprs[str(k)] = {"expr": v}
+        literals = op.get("literals") or {}
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            for k, v in literals.items():
+                d[str(k)] = v
+            for k, v in set_exprs.items():
+                if isinstance(v, str) and v.startswith("="):
+                    d[k] = _safe_eval_expr(v[1:], d)
+                elif isinstance(v, dict) and "expr" in v:
+                    d[k] = _safe_eval_expr(str(v["expr"]), d)
+                elif isinstance(v, dict) and "literal" in v:
+                    d[k] = v["literal"]
+                else:
+                    d[k] = v
+            out_rows.append(d)
+        return out_rows
+    if name == "rename":
+        mapping = op.get("map") or {}
+        if not isinstance(mapping, dict):
+            raise NonRetryableError("transform_bad_rename_map")
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            for old, new in mapping.items():
+                if old in d:
+                    d[str(new)] = d.pop(old)
+            out_rows.append(d)
+        return out_rows
+    if name == "drop":
+        fields = op.get("fields") or ([op["field"]] if op.get("field") else [])
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            for f in fields:
+                d.pop(f, None)
+            out_rows.append(d)
+        return out_rows
+    if name in ("select", "keep"):
+        fields = op.get("fields") or []
+        if not isinstance(fields, list) or not fields:
+            raise NonRetryableError("transform_select_needs_fields")
+        return [{f: _row_ensure_dict(r).get(f) for f in fields[:50]} for r in rows]
+    if name == "template":
+        out_name = str(op.get("out") or "text")
+        fmt = op.get("format")
+        if not isinstance(fmt, str) or len(fmt) > 500:
+            raise NonRetryableError("transform_template_bad_format")
+        def _fmt(r: Any) -> str:
+            def repl(m: re.Match) -> str:
+                ex, v = _row_get(r, m.group(1))
+                return "" if not ex or v is None else str(v)
+            return re.sub(r"\{([A-Za-z_][\w.]*)\}", repl, fmt)[:2000]
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            d[out_name] = _fmt(r)
+            out_rows.append(d)
+        return out_rows
+    if name == "sort":
+        by = op.get("by") or op.get("field")
+        desc = str(op.get("order") or "asc").lower() in ("desc", "descending")
+        def _key(r: Any):
+            ex, v = _row_get(r, by) if by else (True, r)
+            if not ex or v is None:
+                return (1, 0, 0)
+            if isinstance(v, bool):
+                return (0, 0, int(v))
+            if isinstance(v, (int, float)):
+                return (0, 0, v)
+            n = _to_float(v)
+            if n is not None:
+                return (0, 0, n)
+            return (0, 1, str(v).lower())
+        out_rows = sorted(rows, key=_key, reverse=desc)
+        lim = op.get("limit")
+        if lim is not None:
+            out_rows = out_rows[:_clamp_int(lim, 0, _MAX_ROWS, len(out_rows))]
+        return out_rows
+    if name == "group":
+        by = op.get("by") if op.get("by") is not None else op.get("field")
+        aggs = op.get("agg") or {}
+        if not isinstance(aggs, dict):
+            raise NonRetryableError("transform_group_bad_agg")
+        buckets: dict[str, dict] = {}
+        order: list[str] = []
+        for r in rows:
+            if by is None:
+                key_vals: tuple = ()
+            elif isinstance(by, list):
+                key_vals = tuple(_row_get(r, b)[1] for b in by)
+            else:
+                key_vals = (_row_get(r, by)[1],)
+            gk = json.dumps(list(key_vals), ensure_ascii=False, sort_keys=True, default=str)
+            if gk not in buckets:
+                buckets[gk] = {"keys": key_vals, "rows": []}
+                order.append(gk)
+            buckets[gk]["rows"].append(r)
+        out_rows = []
+        by_name = str(op.get("as") or "group")
+        for gk in order:
+            b = buckets[gk]
+            grow: dict[str, Any] = {}
+            if by is None:
+                grow[by_name] = None
+            elif isinstance(by, list):
+                grow[by_name] = {str(b): v for b, v in zip(by, b["keys"])}
+            else:
+                grow[by_name] = b["keys"][0]
+            grow["count"] = len(b["rows"])
+            for aname, aspec in list(aggs.items())[:50]:
+                grow[str(aname)] = _agg_compute(aspec, b["rows"], b["rows"])
+            out_rows.append(grow)
+        sort_by = op.get("sort_by")
+        if sort_by:
+            sb = str(sort_by)
+            out_rows.sort(key=lambda x: (x.get(sb) is None, x.get(sb)), reverse=bool(op.get("desc")))
+        else:
+            out_rows.sort(key=lambda x: x.get("count", 0), reverse=True)
+        lim = op.get("limit")
+        if lim is not None:
+            out_rows = out_rows[:max(1, _clamp_int(lim, 1, 2000, 200))]
+        return out_rows
+    if name == "aggregate":
+        aggs = op.get("agg") or {}
+        if not isinstance(aggs, dict):
+            raise NonRetryableError("transform_aggregate_bad_agg")
+        grow = {}
+        for aname, aspec in list(aggs.items())[:50]:
+            grow[str(aname)] = _agg_compute(aspec, rows, rows)
+        if op.get("with_count", True):
+            grow.setdefault("count", len(rows))
+        return [grow]
+    if name == "dedup":
+        by = op.get("by") if op.get("by") is not None else (op.get("field") if op.get("field") is not None else op.get("keys"))
+        seen = set()
+        out_rows = []
+        for r in rows:
+            if by is None:
+                key = compact_json(r)
+            elif isinstance(by, list):
+                key = compact_json([_row_get(r, b)[1] for b in by])
+            else:
+                key = compact_json(_row_get(r, by)[1])
+            if key in seen:
+                continue
+            seen.add(key)
+            out_rows.append(r)
+        return out_rows
+    if name == "normalize":
+        fields = op.get("fields")
+        rules = op.get("rules") or ["trim", "collapse_ws"]
+        if not isinstance(rules, list):
+            raise NonRetryableError("transform_bad_rules")
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            keys = fields if isinstance(fields, list) else [k for k, v in d.items() if isinstance(v, str)]
+            for f in keys:
+                if f in d and isinstance(d[f], str):
+                    d[f] = _normalize_rule(d[f], rules)
+            out_rows.append(d)
+        return out_rows
+    if name == "regex_extract":
+        fields_spec = op.get("fields")
+        if fields_spec is None and op.get("pattern") is not None:
+            fields_spec = {str(op.get("out") or "match"): {"from": op.get("from") or op.get("field") or "text",
+                                                            "pattern": op.get("pattern"),
+                                                            "group": op.get("group"), "all": op.get("all")}}
+        if not isinstance(fields_spec, dict):
+            raise NonRetryableError("transform_regex_extract_bad_fields")
+        compiled = []
+        for out_name, spec in list(fields_spec.items())[:50]:
+            if isinstance(spec, str):
+                spec = {"pattern": spec}
+            if not isinstance(spec, dict):
+                raise NonRetryableError("transform_regex_extract_bad_spec")
+            pat = spec.get("pattern")
+            if not isinstance(pat, str) or not pat or len(pat) > 300:
+                raise NonRetryableError("transform_bad_regex_pattern")
+            try:
+                rx = re.compile(pat, _regex_flags(spec.get("flags")))
+            except re.error as e:
+                raise NonRetryableError("transform_bad_regex:%s" % str(e)[:80]) from e
+            compiled.append((str(out_name), spec.get("from") or spec.get("field") or "text",
+                             rx, _clamp_int(spec.get("group"), 0, 20, 1 if rx.groups else 0),
+                             bool(spec.get("all"))))
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            for out_name, src_field, rx, grp, allf in compiled:
+                ex, src = _row_get(r, src_field)
+                s = "" if not ex or src is None else str(src)[:_MAX_TEXT_FIELD]
+                if allf:
+                    found = []
+                    for m in rx.finditer(s):
+                        try:
+                            val = m.group(grp)
+                        except IndexError:
+                            val = m.group(0)
+                        found.append(val[:500] if isinstance(val, str) else val)
+                        if len(found) >= 100:
+                            break
+                    d[out_name] = found
+                else:
+                    m = rx.search(s)
+                    val = None
+                    if m:
+                        try:
+                            val = m.group(grp)
+                        except IndexError:
+                            val = m.group(0)
+                    d[out_name] = val[:500] if isinstance(val, str) else val
+            out_rows.append(d)
+        return out_rows
+    if name == "word_count":
+        field = op.get("field") or op.get("from")
+        texts = []
+        if field is not None:
+            for r in rows:
+                ex, v = _row_get(r, field)
+                if ex and v is not None:
+                    texts.append(str(v))
+        else:
+            texts = [str(r) if not isinstance(r, dict) else " ".join(str(v) for v in r.values() if v is not None) for r in rows]
+        blob = " ".join(texts).lower()[:2000000]
+        words = re.findall(r"\w+", blob, flags=re.UNICODE)
+        min_len = _clamp_int(op.get("min_length"), 1, 50, 1)
+        stop = {str(s).lower() for s in (op.get("stopwords") or [])}
+        counts: dict[str, int] = {}
+        for w in words:
+            if len(w) < min_len or w in stop:
+                continue
+            counts[w] = counts.get(w, 0) + 1
+        top = _clamp_int(op.get("top"), 1, 200, 20)
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+        if op.get("keep_rows"):
+            return rows
+        return [{"word": w, "count": c} for w, c in ranked]
+    if name == "hash":
+        algo = str(op.get("algo") or "sha256").lower()
+        if algo not in ("sha256", "sha1", "md5", "sha512"):
+            raise NonRetryableError("transform_bad_hash_algo:%s" % algo[:20])
+        fields = op.get("fields") or ([op["field"]] if op.get("field") else [])
+        if not isinstance(fields, list) or not fields:
+            raise NonRetryableError("transform_hash_needs_fields")
+        prefix = str(op.get("prefix") or "")
+        trunc = op.get("truncate")
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            for f in fields[:50]:
+                v = d.get(f)
+                if v is None:
+                    d["%s_%s" % (f, algo)] = None
+                    continue
+                h = hashlib.new(algo, str(v).encode("utf-8")).hexdigest()
+                if trunc is not None:
+                    t = _clamp_int(trunc, 4, 128, len(h))
+                    h = h[:t]
+                out_name = str(op.get("out")) if (op.get("out") and len(fields) == 1) else "%s_%s" % (f, algo)
+                d[out_name] = prefix + h
+            out_rows.append(d)
+        return out_rows
+    if name == "url_normalize":
+        field = op.get("field") or op.get("from")
+        if not field:
+            raise NonRetryableError("transform_url_normalize_needs_field")
+        out_name = str(op.get("out") or ("%s_norm" % field))
+        strip_utm = bool(op.get("strip_utm", True))
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            v = d.get(field)
+            d[out_name] = _url_normalize_one(str(v), strip_utm) if v is not None else None
+            out_rows.append(d)
+        return out_rows
+    if name == "score":
+        out_name = str(op.get("out") or "score")
+        base = _to_float(op.get("base")) or 0.0
+        rules = op.get("rules") or []
+        if not isinstance(rules, list) or len(rules) > 50:
+            raise NonRetryableError("transform_score_bad_rules")
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            total = base
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    raise NonRetryableError("transform_bad_score_rule")
+                if "when" in rule:
+                    if _cond_match(r, rule["when"]):
+                        add = _to_float(rule.get("add", rule.get("weight", 0)))
+                        total += add or 0.0
+                elif "field" in rule:
+                    ex, v = _row_get(r, rule["field"])
+                    n = _to_float(v) if ex else None
+                    if n is None:
+                        n = _to_float(rule.get("default")) or 0.0
+                    total += n * (_to_float(rule.get("weight")) or 0.0)
+            if op.get("min") is not None:
+                total = max(total, _to_float(op["min"]) or 0.0)
+            if op.get("max") is not None:
+                total = min(total, _to_float(op["max"]) or 0.0)
+            if op.get("round") is not None:
+                total = round(total, _clamp_int(op["round"], 0, 6, 2))
+            if total == int(total):
+                total = int(total)
+            d[out_name] = total
+            out_rows.append(d)
+        return out_rows
+    if name == "cast":
+        fields_spec = op.get("fields") or {}
+        if not isinstance(fields_spec, dict):
+            raise NonRetryableError("transform_cast_bad_fields")
+        out_rows = []
+        for r in rows:
+            d = _row_ensure_dict(r)
+            for f, typ in list(fields_spec.items())[:50]:
+                v = d.get(f)
+                t = str(typ).lower()
+                if v is None:
+                    d[f] = None
+                elif t == "int":
+                    n = _to_float(v)
+                    d[f] = int(n) if n is not None else None
+                elif t == "float":
+                    d[f] = _to_float(v)
+                elif t == "str":
+                    d[f] = str(v)
+                elif t == "bool":
+                    if isinstance(v, str):
+                        d[f] = v.strip().lower() in ("true", "1", "yes", "y", "on")
+                    else:
+                        d[f] = bool(v)
+                else:
+                    raise NonRetryableError("transform_bad_cast:%s" % t[:20])
+            out_rows.append(d)
+        return out_rows
+    if name == "limit":
+        off = _clamp_int(op.get("offset"), 0, _MAX_ROWS, 0)
+        n = _clamp_int(op.get("n", op.get("limit")), 0, _MAX_ROWS, 100)
+        return rows[off:off + n]
+    raise NonRetryableError("transform_unknown_op:%s" % name[:30])
+
+
+def _handle_transform(payload: dict, ctx: JobContext) -> dict:
+    _maybe_delay(payload, ctx)
+    t0 = time.time()
+    rows, source = _transform_input(payload)
+    ops = payload.get("ops")
+    if ops is None and payload.get("op") is not None:
+        ops = [payload]
+    if not isinstance(ops, list) or not ops:
+        raise NonRetryableError("transform_ops_required")
+    if len(ops) > 50:
+        raise NonRetryableError("transform_too_many_ops:%d>50" % len(ops))
+    count_in = len(rows)
+    applied = []
+    for i, op in enumerate(ops):
+        if not isinstance(op, dict):
+            raise NonRetryableError("transform_bad_op:%d" % i)
+        name = str(op.get("op") or "").strip().lower()
+        rows = _transform_apply(name, rows, op)
+        applied.append(name)
+    max_rows = _clamp_int(payload.get("max_rows"), 1, 2000, 100)
+    return {
+        "ok": True, "kind": "transform", "worker_id": ctx.worker_id, "node": ctx.node,
+        "source": source, "count_in": count_in, "count_out": len(rows),
+        "ops_applied": applied, "rows": rows[:max_rows],
+        "rows_truncated": len(rows) > max_rows,
+        "elapsed_ms": round((time.time() - t0) * 1000, 2),
+    }
+
+
 def execute_job(kind: str, payload: Any, ctx: JobContext) -> dict:
     """지원 kind 디스패치. 미지원 kind 는 NonRetryableError."""
     if not isinstance(payload, dict):
@@ -1062,6 +3179,18 @@ def execute_job(kind: str, payload: Any, ctx: JobContext) -> dict:
         return _handle_light(payload, ctx)
     if k == "crawl":
         return _handle_crawl(payload, ctx)
+    if k in ("extract", "html_extract"):
+        return _handle_extract(payload, ctx)
+    if k in ("transform", "batch_compute"):
+        return _handle_transform(payload, ctx)
+    if k in ("verify", "multi_probe"):
+        return _handle_verify(payload, ctx)
+    if k == "rss_sitemap":
+        return _handle_rss_sitemap(payload, ctx)
+    if k == "safe_eval_expr":
+        return _handle_safe_eval_expr(payload, ctx)
+    if k == "sysinfo":
+        return _handle_sysinfo(payload, ctx)
     raise NonRetryableError("unsupported_kind:%s" % (k or "empty"))
 
 
